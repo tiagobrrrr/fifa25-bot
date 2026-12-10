@@ -1,0 +1,176 @@
+{% extends "layout.html" %}
+
+{% block title %}Upload Manual - FIFA 25 Bot{% endblock %}
+
+{% block extra_styles %}
+<style>
+    .upload-header {
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+        padding: 30px;
+        border-radius: 15px;
+        text-align: center;
+        margin-bottom: 30px;
+    }
+
+    .upload-card {
+        background: white;
+        padding: 30px;
+        border-radius: 15px;
+        box-shadow: 0 5px 15px rgba(0,0,0,0.1);
+        margin-bottom: 30px;
+    }
+
+    .upload-card h2 {
+        color: #667eea;
+        margin-bottom: 10px;
+    }
+
+    .upload-card p.help {
+        color: #666;
+        margin-bottom: 20px;
+        line-height: 1.5;
+    }
+
+    .form-group {
+        margin-bottom: 20px;
+    }
+
+    .form-group label {
+        display: block;
+        font-weight: bold;
+        color: #333;
+        margin-bottom: 8px;
+    }
+
+    .form-group input[type="file"],
+    .form-group textarea,
+    .form-group input[type="password"] {
+        width: 100%;
+        padding: 12px;
+        border: 2px solid #e0e0e0;
+        border-radius: 10px;
+        font-size: 1em;
+        font-family: inherit;
+    }
+
+    .form-group textarea {
+        min-height: 160px;
+        resize: vertical;
+        font-family: 'Consolas', monospace;
+        font-size: 0.9em;
+    }
+
+    .submit-btn {
+        padding: 14px 36px;
+        background: linear-gradient(135deg, #27ae60 0%, #229954 100%);
+        color: white;
+        border: none;
+        border-radius: 30px;
+        font-weight: bold;
+        font-size: 1.05em;
+        cursor: pointer;
+        box-shadow: 0 5px 15px rgba(39, 174, 96, 0.3);
+    }
+
+    .submit-btn:hover { transform: translateY(-2px); }
+    .submit-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+
+    .disabled-warning {
+        background: #fdecea;
+        color: #c0392b;
+        padding: 15px 20px;
+        border-radius: 10px;
+        margin-bottom: 20px;
+        font-weight: bold;
+    }
+
+    #result-box {
+        margin-top: 25px;
+        padding: 20px;
+        border-radius: 10px;
+        display: none;
+        white-space: pre-wrap;
+        font-family: 'Consolas', monospace;
+        font-size: 0.9em;
+    }
+
+    #result-box.ok { background: #eafaf1; border: 1px solid #27ae60; color: #1e7e46; }
+    #result-box.erro { background: #fdecea; border: 1px solid #e74c3c; color: #a93226; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="upload-header">
+    <h1>📤 Upload Manual</h1>
+    <p>Envie os arquivos JSON baixados da API do ESportsBattle</p>
+</div>
+
+{% if not webhook_enabled %}
+<div class="disabled-warning">
+    ⚠️ O upload está desativado porque a variável WEBHOOK_KEY não foi configurada no servidor.
+</div>
+{% endif %}
+
+<div class="upload-card">
+    <h2>Como usar</h2>
+    <p class="help">
+        1. Abra no navegador o endpoint desejado, por exemplo
+        <code>football.esportsbattle.com/api/locations/{id}/streaming</code>
+        (é esse que traz o placar das partidas).<br>
+        2. Salve a resposta com Ctrl+S, ou selecione tudo (Ctrl+A) e copie.<br>
+        3. Envie o(s) arquivo(s) abaixo, ou cole o texto diretamente.<br>
+        O bot identifica sozinho o formato de cada arquivo e descarta o que já
+        está salvo — pode enviar o mesmo arquivo mais de uma vez sem duplicar.
+    </p>
+
+    <form id="upload-form">
+        <div class="form-group">
+            <label for="files">Arquivos (.json ou .txt, vários de uma vez)</label>
+            <input type="file" id="files" name="files" accept=".json,.txt" multiple {% if not webhook_enabled %}disabled{% endif %}>
+        </div>
+
+        <div class="form-group">
+            <label for="pasted_json">Ou cole o JSON aqui</label>
+            <textarea id="pasted_json" name="pasted_json" placeholder='[{"id": ...}]' {% if not webhook_enabled %}disabled{% endif %}></textarea>
+        </div>
+
+        <div class="form-group">
+            <label for="token">Chave de envio (WEBHOOK_KEY)</label>
+            <input type="password" id="token" name="token" autocomplete="off" {% if not webhook_enabled %}disabled{% endif %}>
+        </div>
+
+        <button type="submit" class="submit-btn" {% if not webhook_enabled %}disabled{% endif %}>Enviar</button>
+    </form>
+
+    <div id="result-box"></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById('upload-form').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    const box = document.getElementById('result-box');
+    box.style.display = 'block';
+    box.className = '';
+    box.textContent = 'Enviando...';
+
+    const form = new FormData();
+    const fileInput = document.getElementById('files');
+    for (const f of fileInput.files) form.append('files', f);
+    form.append('pasted_json', document.getElementById('pasted_json').value);
+    form.append('token', document.getElementById('token').value);
+
+    try {
+        const resp = await fetch('/api/upload', { method: 'POST', body: form });
+        const data = await resp.json();
+        box.className = data.success ? 'ok' : 'erro';
+        box.textContent = JSON.stringify(data, null, 2);
+    } catch (e) {
+        box.className = 'erro';
+        box.textContent = 'Falha de rede: ' + e;
+    }
+});
+</script>
+{% endblock %}

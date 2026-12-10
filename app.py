@@ -39,23 +39,37 @@ app.config['SECRET_KEY'] = _session_secret
 # Chave de acesso para rotas administrativas (/api/force-scan, /api/send-report)
 ADMIN_TOKEN = os.environ.get('ADMIN_TOKEN')
 
+# Chave separada para a página de upload manual (independente da ADMIN_TOKEN)
+WEBHOOK_KEY = os.environ.get('WEBHOOK_KEY')
 
-def admin_required(f):
-    """Exige ADMIN_TOKEN (header X-Admin-Token, Bearer ou ?token=) na rota."""
-    @wraps(f)
-    def wrapper(*args, **kwargs):
-        if not ADMIN_TOKEN:
-            return jsonify({'success': False, 'error': 'Rota desativada: ADMIN_TOKEN não configurado'}), 503
-        provided = (
-            request.headers.get('X-Admin-Token')
-            or request.headers.get('Authorization', '').removeprefix('Bearer ').strip()
-            or request.args.get('token', '')
-        )
-        if not hmac.compare_digest(provided.encode('utf-8'), ADMIN_TOKEN.encode('utf-8')):
-            logger.warning(f"🚫 Acesso negado a {request.path} (token inválido)")
-            return jsonify({'success': False, 'error': 'Não autorizado'}), 401
-        return f(*args, **kwargs)
-    return wrapper
+
+def _key_required(get_key, key_name, header_name):
+    """Fábrica de decorators: exige uma chave específica (header, Bearer ou ?token=)."""
+    def decorator(f):
+        @wraps(f)
+        def wrapper(*args, **kwargs):
+            expected = get_key()
+            if not expected:
+                return jsonify({'success': False, 'error': f'Rota desativada: {key_name} não configurada'}), 503
+            provided = (
+                request.headers.get(header_name)
+                or request.headers.get('Authorization', '').removeprefix('Bearer ').strip()
+                or request.args.get('token', '')
+                or request.form.get('token', '')
+            )
+            if not hmac.compare_digest(provided.encode('utf-8'), expected.encode('utf-8')):
+                logger.warning(f"🚫 Acesso negado a {request.path} ({key_name} inválida)")
+                return jsonify({'success': False, 'error': 'Não autorizado'}), 401
+            return f(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+# Exige ADMIN_TOKEN (header X-Admin-Token, Bearer ou ?token=) na rota.
+admin_required = _key_required(lambda: ADMIN_TOKEN, 'ADMIN_TOKEN', 'X-Admin-Token')
+
+# Exige WEBHOOK_KEY (header X-Webhook-Key, Bearer, ?token= ou campo 'token' do form) na rota.
+webhook_required = _key_required(lambda: WEBHOOK_KEY, 'WEBHOOK_KEY', 'X-Webhook-Key')
 
 
 # Configuração do banco de dados
@@ -219,6 +233,7 @@ class Analysis(db.Model):
 # Importar serviços
 from web_scraper import FIFA25Scraper
 from data_analyzer import DataAnalyzer
+from upload_parser import parse_upload, UnrecognizedFormatError
 
 try:
     from email_service import EmailService
@@ -250,7 +265,7 @@ telegram = TelegramService() if telegram_enabled else None
 
 # Configurações do scheduler
 SCAN_INTERVAL = int(os.environ.get('SCAN_INTERVAL', 30))
-RUN_SCRAPER = os.environ.get('RUN_SCRAPER', 'true').lower() == 'true'
+RUN_SCRAPER = os.environ.get('RUN_SCRAPER', 'false').lower() == 'true'
 
 # Estatísticas globais
 stats = {
@@ -671,6 +686,99 @@ def save_match(match_data):
         db.session.rollback()
         logger.error(f"Erro ao salvar partida: {e}")
         return None
+
+
+# ==================== UPLOAD MANUAL ====================
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB por arquivo
+MAX_FILES_PER_UPLOAD = 20
+
+
+@app.route('/upload')
+def upload_page():
+    """Página para enviar manualmente os JSON baixados da API do ESportsBattle."""
+    return render_template('upload.html', webhook_enabled=bool(WEBHOOK_KEY))
+
+
+@app.route('/api/upload', methods=['POST'])
+@webhook_required
+def api_upload():
+    """
+    Recebe um ou mais arquivos .json/.txt (multipart/form-data, campo "files"),
+    ou um texto colado (campo "pasted_json"), reconhece o formato de cada um
+    e grava as partidas com a mesma save_match() usada pelo scraper automático.
+    """
+    import json as _json
+
+    raw_payloads = []  # lista de (nome_de_origem, texto)
+
+    files = request.files.getlist('files')
+    if len(files) > MAX_FILES_PER_UPLOAD:
+        return jsonify({'success': False, 'error': f'Máximo de {MAX_FILES_PER_UPLOAD} arquivos por envio'}), 400
+
+    for f in files:
+        if not f or not f.filename:
+            continue
+        if not f.filename.lower().endswith(('.json', '.txt')):
+            return jsonify({'success': False, 'error': f"Arquivo '{f.filename}' não é .json nem .txt"}), 400
+        content = f.read(MAX_UPLOAD_BYTES + 1)
+        if len(content) > MAX_UPLOAD_BYTES:
+            return jsonify({'success': False, 'error': f"Arquivo '{f.filename}' excede o limite de 10 MB"}), 400
+        raw_payloads.append((f.filename, content.decode('utf-8', errors='replace')))
+
+    pasted = request.form.get('pasted_json', '').strip()
+    if pasted:
+        if len(pasted.encode('utf-8')) > MAX_UPLOAD_BYTES:
+            return jsonify({'success': False, 'error': 'Texto colado excede o limite de 10 MB'}), 400
+        raw_payloads.append(('(colado)', pasted))
+
+    if not raw_payloads:
+        return jsonify({'success': False, 'error': 'Nenhum arquivo ou texto enviado'}), 400
+
+    resultados = []
+    total_salvas = 0
+
+    for origem, texto in raw_payloads:
+        try:
+            data = _json.loads(texto)
+        except _json.JSONDecodeError as e:
+            resultados.append({'arquivo': origem, 'ok': False, 'erro': f'JSON inválido: {e}'})
+            continue
+
+        try:
+            match_list, formato = parse_upload(data)
+        except UnrecognizedFormatError as e:
+            resultados.append({'arquivo': origem, 'ok': False, 'erro': str(e)})
+            continue
+
+        salvas_aqui = 0
+        erros_aqui = 0
+        for match_data in match_list:
+            try:
+                match = save_match(match_data)
+                if match:
+                    salvas_aqui += 1
+            except Exception as e:
+                erros_aqui += 1
+                logger.error(f"Erro ao salvar partida do upload ({origem}): {e}")
+
+        total_salvas += salvas_aqui
+        resultados.append({
+            'arquivo': origem,
+            'ok': True,
+            'formato_detectado': formato,
+            'partidas_no_arquivo': len(match_list),
+            'partidas_salvas': salvas_aqui,
+            'erros': erros_aqui,
+        })
+        logger.info(f"📤 Upload '{origem}': {formato} | {salvas_aqui}/{len(match_list)} partidas salvas")
+
+    algum_ok = any(r['ok'] for r in resultados)
+    return jsonify({
+        'success': algum_ok,
+        'total_partidas_salvas': total_salvas,
+        'arquivos': resultados,
+    }), (200 if algum_ok else 422)
 
 
 # ==================== ROTAS ====================
