@@ -1621,28 +1621,6 @@ def calculate_player_stats(player_id):
     return stats
 
 
-@app.route('/matches')
-def live_matches():
-    """Página de partidas ao vivo"""
-    try:
-        logger.info("📄 ROTA /matches acessada")
-        matches_list = Match.query.filter_by(status_id=2).order_by(Match.date.desc()).all()
-        logger.info(f"📄 Encontradas {len(matches_list)} partidas ao vivo")
-        
-        for match in matches_list:
-            if match.date:
-                match.date_brasilia = to_brasilia_time(match.date).strftime('%d/%m/%Y %H:%M')
-        
-        logger.info(f"📄 Renderizando template matches.html com {len(matches_list)} partidas")
-        return render_template('matches.html', matches=matches_list, total_matches=len(matches_list))
-    
-    except Exception as e:
-        logger.error(f"❌ Erro na rota /matches: {e}")
-        import traceback
-        logger.error(traceback.format_exc())
-        return f"Erro ao carregar partidas: {str(e)}", 500
-
-
 @app.route('/players')
 def players_by_stadium():
     """Aba Jogadores - Players ativos por estádio"""
@@ -1884,36 +1862,6 @@ def statistics():
         import traceback
         logger.error(traceback.format_exc())
         return f"Erro crítico: {str(e)}", 500
-
-
-@app.route('/upcoming')
-def upcoming():
-    """Página de partidas agendadas"""
-    page = request.args.get('page', 1, type=int)
-    per_page = 30
-    
-    query = Match.query.filter_by(status_id=1)
-    
-    pagination_obj = query.order_by(Match.date.asc()).paginate(page=page, per_page=per_page, error_out=False)
-    
-    matches_list = pagination_obj.items
-    
-    for match in matches_list:
-        if match.date:
-            match.date = to_brasilia_time(match.date).strftime('%d/%m/%Y %H:%M')
-    
-    pagination = {
-        'page': page,
-        'pages': pagination_obj.pages,
-        'total': pagination_obj.total,
-        'per_page': per_page,
-        'has_prev': pagination_obj.has_prev,
-        'has_next': pagination_obj.has_next,
-        'prev_num': pagination_obj.prev_num,
-        'next_num': pagination_obj.next_num
-    }
-    
-    return render_template('upcoming.html', matches=matches_list, pagination=pagination, total_matches=pagination_obj.total)
 
 
 def generate_excel_report(matches, filename):
@@ -2306,111 +2254,160 @@ def download_charts():
         return jsonify({'error': str(e)}), 500
 
 
+def _safe_sheet_name(name, used_names):
+    """Nome de aba do Excel: até 31 caracteres, sem caracteres inválidos, sem repetir."""
+    import re
+    cleaned = re.sub(r'[\\/*?:\[\]]', '', str(name)).strip() or 'Sem_Nome'
+    base = cleaned[:31]
+    candidate = base
+    n = 2
+    while candidate.lower() in used_names:
+        suffix = f'_{n}'
+        candidate = base[:31 - len(suffix)] + suffix
+        n += 1
+    used_names.add(candidate.lower())
+    return candidate
+
+
 @app.route('/api/download/head-to-head')
 def download_head_to_head():
-    """Download planilha de confrontos diretos"""
-    import pandas as pd
-    
+    """Download da planilha de confrontos: aba Resumo + uma aba por jogador da casa"""
+    from openpyxl import Workbook
+    from openpyxl.styles import PatternFill, Font, Alignment
+    from openpyxl.utils import get_column_letter
+
     try:
         logger.info("⚔️ Gerando planilha de confrontos...")
-        
-        # Coletar confrontos por estádio
-        confrontos_data = {}
-        matches = Match.query.filter_by(status_id=3).all()
-        
-        temp_confrontos = {}
-        
-        for match in matches:
-            if not (match.score1 is not None and match.score2 is not None):
-                continue
-            if not (match.player1_nickname and match.player2_nickname):
-                continue
-            
-            stadium = match.location_name or 'Desconhecido'
-            players = tuple(sorted([match.player1_nickname, match.player2_nickname]))
-            key = (stadium, players)
-            
-            if key not in temp_confrontos:
-                temp_confrontos[key] = {
-                    'Estádio': stadium,
-                    'Jogador 1': players[0],
-                    'Jogador 2': players[1],
-                    'Total Partidas': 0,
-                    f'Vitórias {players[0]}': 0,
-                    f'Vitórias {players[1]}': 0,
-                    'Empates': 0,
-                    f'Total Gols {players[0]}': 0,
-                    f'Total Gols {players[1]}': 0,
-                    f'Média Gols/Partida {players[0]}': 0,
-                    f'Média Gols/Partida {players[1]}': 0
-                }
-            
-            confronto = temp_confrontos[key]
-            confronto['Total Partidas'] += 1
-            
-            # Identificar quem é quem
-            if match.player1_nickname == players[0]:
-                p1_score = match.score1
-                p2_score = match.score2
-            else:
-                p1_score = match.score2
-                p2_score = match.score1
-            
-            confronto[f'Total Gols {players[0]}'] += p1_score
-            confronto[f'Total Gols {players[1]}'] += p2_score
-            
-            if p1_score > p2_score:
-                confronto[f'Vitórias {players[0]}'] += 1
-            elif p2_score > p1_score:
-                confronto[f'Vitórias {players[1]}'] += 1
-            else:
-                confronto['Empates'] += 1
-        
-        # Calcular médias e organizar por estádio
-        for (stadium, players), data in temp_confrontos.items():
-            if data['Total Partidas'] > 0:
-                data[f'Média Gols/Partida {players[0]}'] = round(data[f'Total Gols {players[0]}'] / data['Total Partidas'], 2)
-                data[f'Média Gols/Partida {players[1]}'] = round(data[f'Total Gols {players[1]}'] / data['Total Partidas'], 2)
-            
-            if stadium not in confrontos_data:
-                confrontos_data[stadium] = []
-            confrontos_data[stadium].append(data)
-        
-        # Criar Excel
+
+        matches = (
+            Match.query
+            .filter_by(status_id=3)
+            .filter(Match.score1.isnot(None), Match.score2.isnot(None))
+            .filter(Match.player1_nickname.isnot(None), Match.player2_nickname.isnot(None))
+            .order_by(Match.date.desc())
+            .all()
+        )
+
+        # Agrupar partidas por jogador da casa (player1 = "Player Casa")
+        by_home_player = {}
+        for m in matches:
+            by_home_player.setdefault(m.player1_nickname, []).append(m)
+
+        # Estatísticas agregadas por jogador (considerando as duas posições, casa e fora)
+        resumo_por_jogador = {}
+        for m in matches:
+            for nick, gf, ga in (
+                (m.player1_nickname, m.score1, m.score2),
+                (m.player2_nickname, m.score2, m.score1),
+            ):
+                r = resumo_por_jogador.setdefault(nick, {
+                    'Player': nick, 'Jogos': 0, 'Vitórias': 0, 'Derrotas': 0, 'Empates': 0,
+                    'Gols Marcados': 0, 'Gols Sofridos': 0,
+                })
+                r['Jogos'] += 1
+                r['Gols Marcados'] += gf
+                r['Gols Sofridos'] += ga
+                if gf > ga:
+                    r['Vitórias'] += 1
+                elif gf < ga:
+                    r['Derrotas'] += 1
+                else:
+                    r['Empates'] += 1
+
+        wb = Workbook()
+        header_font = Font(bold=True, color='FFFFFF')
+        header_fill = PatternFill(start_color='305496', end_color='305496', fill_type='solid')
+        win_fill = PatternFill(start_color='C6EFCE', end_color='C6EFCE', fill_type='solid')
+        loss_fill = PatternFill(start_color='FFC7CE', end_color='FFC7CE', fill_type='solid')
+        draw_fill = PatternFill(start_color='FFEB9C', end_color='FFEB9C', fill_type='solid')
+
+        # --- Aba Resumo ---
+        ws = wb.active
+        ws.title = 'Resumo'
+        resumo_cols = ['Player', 'Jogos', 'Vitórias', 'Derrotas', 'Empates',
+                       'Vitórias (%)', 'Derrotas (%)', 'Empates (%)',
+                       'Média Gols Marcados', 'Média Gols Sofridos']
+        ws.append(resumo_cols)
+        for col_idx in range(1, len(resumo_cols) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal='center')
+
+        for nick in sorted(resumo_por_jogador.keys()):
+            r = resumo_por_jogador[nick]
+            jogos = r['Jogos'] or 1
+            ws.append([
+                r['Player'], r['Jogos'], r['Vitórias'], r['Derrotas'], r['Empates'],
+                round(r['Vitórias'] / jogos * 100, 1),
+                round(r['Derrotas'] / jogos * 100, 1),
+                round(r['Empates'] / jogos * 100, 1),
+                round(r['Gols Marcados'] / jogos, 2),
+                round(r['Gols Sofridos'] / jogos, 2),
+            ])
+        for col_idx, col_name in enumerate(resumo_cols, start=1):
+            ws.column_dimensions[get_column_letter(col_idx)].width = max(14, len(col_name) + 2)
+
+        # --- Uma aba por jogador da casa ---
+        used_names = {'resumo'}
+        partida_cols = ['#', 'Data', 'Temporada', 'Player Casa', 'Time Casa',
+                        'Gols Casa', 'Gols Visitante', 'Player Visitante',
+                        'Time Visitante', 'Resultado']
+
+        for home_player in sorted(by_home_player.keys()):
+            player_matches = sorted(
+                by_home_player[home_player],
+                key=lambda m: m.date or datetime.min,
+                reverse=True,
+            )
+            sheet_name = _safe_sheet_name(home_player, used_names)
+            ws = wb.create_sheet(sheet_name)
+            ws.append(partida_cols)
+            for col_idx in range(1, len(partida_cols) + 1):
+                cell = ws.cell(row=1, column=col_idx)
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.alignment = Alignment(horizontal='center')
+
+            for i, m in enumerate(player_matches, start=1):
+                if m.score1 > m.score2:
+                    resultado = 'Vitória'
+                    fill = win_fill
+                elif m.score1 < m.score2:
+                    resultado = 'Derrota'
+                    fill = loss_fill
+                else:
+                    resultado = 'Empate'
+                    fill = draw_fill
+
+                data_str = to_brasilia_time(m.date).strftime('%Y-%m-%d %H:%M') if m.date else ''
+                row = [
+                    i, data_str, m.tournament_token or '',
+                    m.player1_nickname, m.player1_team_name or '',
+                    m.score1, m.score2,
+                    m.player2_nickname, m.player2_team_name or '',
+                    resultado,
+                ]
+                ws.append(row)
+                row_idx = ws.max_row
+                for col_idx in range(1, len(partida_cols) + 1):
+                    ws.cell(row=row_idx, column=col_idx).fill = fill
+
+            for col_idx, col_name in enumerate(partida_cols, start=1):
+                ws.column_dimensions[get_column_letter(col_idx)].width = max(12, len(col_name) + 2)
+
         output = BytesIO()
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            for stadium in sorted(confrontos_data.keys()):
-                df = pd.DataFrame(confrontos_data[stadium])
-                df = df.sort_values('Total Partidas', ascending=False)
-                
-                # Nome da aba (máximo 31 caracteres)
-                sheet_name = stadium[:31]
-                df.to_excel(writer, sheet_name=sheet_name, index=False)
-                
-                # Ajustar largura das colunas
-                worksheet = writer.sheets[sheet_name]
-                for column in worksheet.columns:
-                    max_length = 0
-                    column_letter = column[0].column_letter
-                    for cell in column:
-                        try:
-                            if len(str(cell.value)) > max_length:
-                                max_length = len(cell.value)
-                        except:
-                            pass
-                    adjusted_width = min(max_length + 2, 50)
-                    worksheet.column_dimensions[column_letter].width = adjusted_width
-        
+        wb.save(output)
         output.seek(0)
-        logger.info("⚔️ Planilha de confrontos gerada com sucesso")
-        
+        logger.info(f"⚔️ Planilha de confrontos gerada: {len(by_home_player)} abas de jogador + Resumo")
+
         return send_file(
             output,
             mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             as_attachment=True,
-            download_name=f'FIFA25_Confrontos_{datetime.now().strftime("%Y%m%d")}.xlsx'
+            download_name=f'fifa25_confrontos_{datetime.now().strftime("%Y-%m-%d")}.xlsx'
         )
-    
+
     except Exception as e:
         logger.error(f"❌ Erro ao gerar planilha de confrontos: {e}")
         return jsonify({'error': str(e)}), 500

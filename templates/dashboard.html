@@ -351,50 +351,6 @@ updateClock(); // Executar imediatamente
     {% endif %}
 </div>
 
-<!-- Próximas Partidas AGENDADAS -->
-<div class="section">
-    <div class="section-header">
-        <h2>📅 Próximas Partidas</h2>
-        <a href="/upcoming" class="view-all-btn">Ver Todas →</a>
-    </div>
-    
-    {% if summary.has_upcoming_matches %}
-        {% for match in summary.upcoming_matches[:5] %}
-        <div class="match-card">
-            <div class="match-header">
-                <span class="match-id">Match #{{ match.match_id }}</span>
-                <span class="match-status status-upcoming">📅 AGENDADA</span>
-            </div>
-            <div class="match-players">
-                <div class="player">
-                    <div class="player-name">{{ match.player1_nickname }}</div>
-                    <div class="player-team">⚽ {{ match.player1_team_name }}</div>
-                </div>
-                <div class="vs">VS</div>
-                <div class="player">
-                    <div class="player-name">{{ match.player2_nickname }}</div>
-                    <div class="player-team">⚽ {{ match.player2_team_name }}</div>
-                </div>
-            </div>
-            <div class="match-info">
-                <span>📍 {{ match.location_name }}</span>
-                <span>🏆 {{ match.tournament_token }}</span>
-                <span>🕐 {{ match.date }}</span>
-            </div>
-        </div>
-        {% endfor %}
-    {% else %}
-        <div class="empty-state">
-            <div class="empty-state-icon">📅</div>
-            <p>Nenhuma partida agendada</p>
-        </div>
-    {% endif %}
-</div>
-
-<div class="refresh-info">
-    ⏱️ Esta página atualiza automaticamente a cada 30 segundos
-</div>
-
 <script>
     // Auto-refresh a cada 30 segundos
     setTimeout(function() {
